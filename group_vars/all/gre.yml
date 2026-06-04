@@ -22,35 +22,35 @@
 #   2. Run: ansible-playbook -i inventory.ini setup-gre-forward.yml
 
 gre_tunnels:
-  - ru_node: prx1-rf-bypass-a
+  - ru_node: ru_node1
     interface: gre1
-    remote_ip: 158.160.127.217
+    remote_ip: <gre-peer-1-ip>
     tunnel_ip: 10.230.0.17/30
   
 
-  - ru_node: prx1-rf-bypass-b
+  - ru_node: ru_node2
     interface: gre1
-    remote_ip: 158.160.127.217
+    remote_ip: <gre-peer-1-ip>
     tunnel_ip: 10.230.0.21/30
 
 
 # vpn1 srv
-  - ru_node: prx1-rf-bypass-a
+  - ru_node: ru_node1
     interface: gre2
-    remote_ip: 172.16.66.57
+    remote_ip: <gre-peer-2-ip>
     tunnel_ip: 10.230.0.25/30
 # vpn2 srv
-  - ru_node: prx1-rf-bypass-a
+  - ru_node: ru_node1
     interface: gre3
-    remote_ip: 172.16.67.45
+    remote_ip: <gre-peer-3-ip>
     tunnel_ip: 10.230.0.29/30
 # vpn1 srv 
-  - ru_node: prx1-rf-bypass-b
+  - ru_node: ru_node2
     interface: gre2
-    remote_ip: 172.16.66.57
+    remote_ip: <gre-peer-2-ip>
     tunnel_ip: 10.230.0.33/30
 # vpn2 srv
-  - ru_node: prx1-rf-bypass-b
+  - ru_node: ru_node2
     interface: gre3
-    remote_ip: 172.16.67.45
+    remote_ip: <gre-peer-3-ip>
     tunnel_ip: 10.230.0.37/30

@@ -183,7 +183,7 @@ and you want clients updated too.
    `ru_interface` (`wgN`) on each ru_node and assign a `failover_priority`
    (lower = preferred in priority mode; any non-overlapping integer is fine in LB mode):
    ```yaml
-   - ru_node: prx1-rf-bypass-a
+   - ru_node: ru_node1
      exit_node: newexit
      ru_interface: wg3
      failover_priority: 3
@@ -201,7 +201,7 @@ and you want clients updated too.
    exported as `$RU_BECOME_PASS`).
 2. Add it to `[ru_nodes]` in [inventory.ini](inventory.ini) with a unique `wg_ip`:
    ```ini
-   prx1-rf-bypass-c  ansible_host=172.16.68.9  wg_ip=10.230.0.12
+   ru_node3  ansible_host=<ru-node-3-lan-ip>  wg_ip=10.230.0.12
    ```
 3. Append one `wg_connections` entry per exit tunnel it should use
    ([group_vars/all/wg.yml](group_vars/all/wg.yml)).
@@ -209,10 +209,10 @@ and you want clients updated too.
    priority mode instead of LB.
 5. Run the full deploy sequence, targeting just the new host to save time:
    ```bash
-   ansible-playbook -i inventory.ini setup-wg-cloak.yml     --limit prx1-rf-bypass-c,exit_nodes
-   ansible-playbook -i inventory.ini setup-envoy-wg.yml     --limit prx1-rf-bypass-c
-   ansible-playbook -i inventory.ini setup-pac-wpad.yml     --limit prx1-rf-bypass-c   # if serving PAC locally
-   ansible-playbook -i inventory.ini setup-gre-forward.yml  --limit prx1-rf-bypass-c   # if GRE ingress needed
+   ansible-playbook -i inventory.ini setup-wg-cloak.yml     --limit ru_node3,exit_nodes
+   ansible-playbook -i inventory.ini setup-envoy-wg.yml     --limit ru_node3
+   ansible-playbook -i inventory.ini setup-pac-wpad.yml     --limit ru_node3   # if serving PAC locally
+   ansible-playbook -i inventory.ini setup-gre-forward.yml  --limit ru_node3   # if GRE ingress needed
    ```
    (Include `exit_nodes` in the first `--limit` so the peer side of the new
    tunnel is configured.)
@@ -229,8 +229,8 @@ before you decide to route real traffic through it.
 1. Provision the exit node and append a `wg_connections` entry as for a normal
    tunnel, then add `monitor_only: true`:
    ```yaml
-   - ru_node: prx1-rf-bypass-a
-     exit_node: ufo-exit-nl
+   - ru_node: ru_node1
+     exit_node: exit_node5
      ru_interface: wg3
      failover_priority: 9         # required by the sort, otherwise ignored
      monitor_only: true

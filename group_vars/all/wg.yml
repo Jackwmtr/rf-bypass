@@ -33,50 +33,50 @@
 #      pick any non-overlapping value.
 
 wg_connections:
-  # - ru_node: prx1-rf-bypass-a #dead. placeholder for the new nodes
-  #   exit_node: ufo-exit-ge
+  # - ru_node: ru_node1 #dead. placeholder for the new nodes
+  #   exit_node: exit_node1
   #   ru_interface: wg1
   #   failover_priority: 1
   #   weight: 1
-  - ru_node: prx1-rf-bypass-a
-    exit_node: ufo-exit-tr
+  - ru_node: ru_node1
+    exit_node: exit_node2
     ru_interface: wg2
     failover_priority: 2
     weight: 1
-  - ru_node: prx1-rf-bypass-a
-    exit_node: ubuntu-dubai-2gb
+  - ru_node: ru_node1
+    exit_node: exit_node3
     ru_interface: wg3
     failover_priority: 3
     weight: 1
     monitor_only: true
 
-  - ru_node: prx1-rf-bypass-a
-    exit_node: ubuntu-amsterdam-2gb
+  - ru_node: ru_node1
+    exit_node: exit_node4
     ru_interface: wg4
     failover_priority: 4
     weight: 1
     #monitor_only: true
 
-  # - ru_node: prx1-rf-bypass-b #dead. placeholder for the new nodes
-  #   exit_node: ufo-exit-ge
+  # - ru_node: ru_node2 #dead. placeholder for the new nodes
+  #   exit_node: exit_node1
   #   ru_interface: wg1
   #   failover_priority: 1
   #   weight: 1
-  - ru_node: prx1-rf-bypass-b
-    exit_node: ufo-exit-tr
+  - ru_node: ru_node2
+    exit_node: exit_node2
     ru_interface: wg2
     failover_priority: 2
     weight: 1
     
-  - ru_node: prx1-rf-bypass-b
-    exit_node: ubuntu-dubai-2gb
+  - ru_node: ru_node2
+    exit_node: exit_node3
     ru_interface: wg3
     failover_priority: 3
     weight: 1
     monitor_only: true
 
-  - ru_node: prx1-rf-bypass-b
-    exit_node: ubuntu-amsterdam-2gb
+  - ru_node: ru_node2
+    exit_node: exit_node4
     ru_interface: wg4
     failover_priority: 4
     weight: 1
