@@ -1,0 +1,83 @@
+# WireGuard + Cloak connection map — single source of truth for the tunnel topology.
+#
+# Each entry describes one tunnel between a ru_node and an exit_node.
+# Traffic flow: WG client -> ck-client (127.0.0.1) -> ck-server (exit:443) -> WG server
+#
+#   ru_node / exit_node  : inventory hostnames (must match inventory.ini exactly)
+#   ru_interface         : WireGuard interface name on the ru_node for this connection
+#   failover_priority    : lower = preferred; drives metric-1000 fallback selection
+#   weight               : multipath load-balancing weight (default: 1 = equal)
+#   monitor_only         : optional, set to `true` to bring the tunnel up and have the
+#                          watchdog ping it (UP/DOWN appears in `journalctl -t wg-failover`),
+#                          but exclude it from all routing — no metric route, no multipath
+#                          nexthop, never picked as the metric-1000 fallback. Use for
+#                          standby exits you want to verify availability of without
+#                          carrying user traffic. Omit the key (or remove it) to make
+#                          the tunnel routed again. There is no `monitor_only: false` —
+#                          presence of the key is what counts.
+#
+# Cloak local ports are derived automatically: wg_listen_port + interface number
+#   wg0 -> 51820, wg1 -> 51821, etc.
+#
+# Adding a second ru_node to the same exit_node:
+#   1. Add the host to [ru_nodes] in inventory.ini with a unique wg_ip.
+#   2. Append an entry below: ru_interface: wg0, failover_priority: 1
+#
+# Adding a standby tunnel from an existing ru_node to a second exit_node:
+#   1. Add the exit_node to [exit_nodes] in inventory.ini.
+#   2. Append an entry below: ru_interface: wg1, failover_priority: 2
+#
+# Adding a monitor-only tunnel (liveness-check, not routed):
+#   1. As above, then add `monitor_only: true`. failover_priority is still
+#      required by the sort but is otherwise ignored for monitor-only entries;
+#      pick any non-overlapping value.
+
+wg_connections:
+  # - ru_node: prx1-rf-bypass-a #dead. placeholder for the new nodes
+  #   exit_node: ufo-exit-ge
+  #   ru_interface: wg1
+  #   failover_priority: 1
+  #   weight: 1
+  - ru_node: prx1-rf-bypass-a
+    exit_node: ufo-exit-tr
+    ru_interface: wg2
+    failover_priority: 2
+    weight: 1
+  - ru_node: prx1-rf-bypass-a
+    exit_node: ubuntu-dubai-2gb
+    ru_interface: wg3
+    failover_priority: 3
+    weight: 1
+    monitor_only: true
+
+  - ru_node: prx1-rf-bypass-a
+    exit_node: ubuntu-amsterdam-2gb
+    ru_interface: wg4
+    failover_priority: 4
+    weight: 1
+    #monitor_only: true
+
+  # - ru_node: prx1-rf-bypass-b #dead. placeholder for the new nodes
+  #   exit_node: ufo-exit-ge
+  #   ru_interface: wg1
+  #   failover_priority: 1
+  #   weight: 1
+  - ru_node: prx1-rf-bypass-b
+    exit_node: ufo-exit-tr
+    ru_interface: wg2
+    failover_priority: 2
+    weight: 1
+    
+  - ru_node: prx1-rf-bypass-b
+    exit_node: ubuntu-dubai-2gb
+    ru_interface: wg3
+    failover_priority: 3
+    weight: 1
+    monitor_only: true
+
+  - ru_node: prx1-rf-bypass-b
+    exit_node: ubuntu-amsterdam-2gb
+    ru_interface: wg4
+    failover_priority: 4
+    weight: 1
+    #monitor_only: true

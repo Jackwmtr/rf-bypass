@@ -1,0 +1,59 @@
+---
+# Ansible Playbook: regenerate Envoy config from resources.txt and reload.
+#
+# Use this when resources.txt (or proxy-only.txt) changed and you only need to
+# refresh the domain allowlist — skips Envoy install, policy routing, watchdog.
+#
+# Usage:
+#   ansible-playbook -i inventory.ini update-envoy-config.yml
+
+- name: Regenerate Envoy config from resources.txt
+  hosts: ru_nodes
+  become: yes
+  vars:
+    envoy_config_path: /etc/envoy/envoy.yaml
+    envoy_resources_file: "{{ playbook_dir }}/resources/resources.txt"
+    envoy_proxy_only_file: "{{ playbook_dir }}/resources/proxy-only.txt"
+    _envoy_raw_entries: >-
+      {{
+        lookup('file', envoy_resources_file)
+        .splitlines()
+        | map('trim')
+        | reject('equalto', '')
+        | reject('match', '^#')
+        | unique
+        | list
+      }}
+    _envoy_proxy_only_raw: "{{ lookup('file', envoy_proxy_only_file, errors='ignore') | default('') }}"
+    _envoy_proxy_only_entries: >-
+      {{
+        _envoy_proxy_only_raw.splitlines()
+        | map('trim')
+        | reject('equalto', '')
+        | reject('match', '^#')
+        | unique
+        | list
+        if _envoy_proxy_only_raw | length > 0
+        else []
+      }}
+    envoy_all_domain_entries: "{{ (_envoy_raw_entries + _envoy_proxy_only_entries) | unique | list }}"
+    envoy_exact_domains: "{{ envoy_all_domain_entries | reject('search', '[*?]') | list }}"
+    envoy_glob_patterns: "{{ envoy_all_domain_entries | select('search', '[*?]') | list }}"
+  handlers:
+    - name: restart envoy
+      systemd:
+        name: envoy.service
+        state: restarted
+  tasks:
+    - name: Regenerate Envoy config
+      template:
+        src: "{{ playbook_dir }}/templates/envoy.yaml.j2"
+        dest: "{{ envoy_config_path }}"
+        owner: root
+        group: root
+        mode: "0644"
+      notify: restart envoy
+
+    - name: Validate Envoy config
+      command: "envoy --mode validate -c {{ envoy_config_path }}"
+      changed_when: false

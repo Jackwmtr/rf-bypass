@@ -1,0 +1,13 @@
+[Interface]
+PrivateKey = {{ item.privkey }}
+Address = {{ wg_ip }}/32
+Table = off
+SaveConfig = false
+PostUp = ip route replace {{ item.exit_wg_ip }}/32 dev %i
+PostDown = ip route del {{ item.exit_wg_ip }}/32 dev %i 2>/dev/null || true
+
+[Peer]
+PublicKey = {{ item.exit_pubkey }}
+Endpoint = 127.0.0.1:{{ item.cloak_local_port }}
+AllowedIPs = 0.0.0.0/0
+PersistentKeepalive = 25

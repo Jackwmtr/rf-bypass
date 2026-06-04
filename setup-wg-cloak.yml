@@ -1,0 +1,616 @@
+---
+# Ansible Playbook: WireGuard + Cloak tunnel setup (multi-node)
+#
+# Connections are declared in group_vars/all/wg.yml.
+# WireGuard keys are generated once per node/interface and never overwritten.
+# Cloak credentials are generated once per exit node and saved locally.
+#
+# Traffic flow (per connection):
+#   RU node: WireGuard -> 127.0.0.1:<port> (ck-client) -> exit_host:443
+#   Exit node: :443 (ck-server) -> 127.0.0.1:51820 -> WireGuard
+#
+# Usage:
+#   Full setup:
+#     ansible-playbook -i inventory.ini setup-wg-cloak.yml
+#
+#   Only exit nodes:
+#     ansible-playbook -i inventory.ini setup-wg-cloak.yml --tags exit_nodes
+#
+#   Only RU nodes (requires prior exit_nodes run for Cloak credentials):
+#     ansible-playbook -i inventory.ini setup-wg-cloak.yml --tags ru_nodes
+#
+#   Verification only:
+#     ansible-playbook -i inventory.ini setup-wg-cloak.yml --tags verify
+#
+#   Re-generate Cloak keys on exit nodes:
+#     ansible-playbook -i inventory.ini setup-wg-cloak.yml --tags exit_nodes -e force_cloak_rekey=true
+
+# ====================================================================
+# Play 1: Generate WireGuard keys + prepare Cloak key directory
+# ====================================================================
+- name: Generate WireGuard keys locally
+  hosts: localhost
+  gather_facts: no
+  connection: local
+  tags: always
+  tasks:
+    - name: Create WireGuard key directory
+      file:
+        path: "{{ playbook_dir }}/wg-keys"
+        state: directory
+        mode: '0700'
+
+    - name: Create Cloak key directory
+      file:
+        path: "{{ playbook_dir }}/wg-cloak-keys"
+        state: directory
+        mode: '0700'
+
+    - name: Verify wireguard-tools is installed locally
+      command: which wg
+      register: wg_check
+      changed_when: false
+      failed_when: wg_check.rc != 0
+
+    - name: Check sshpass for password-auth hosts
+      command: which sshpass
+      register: sshpass_check
+      failed_when: false
+      changed_when: false
+
+    - name: Fail if sshpass missing for password-auth hosts
+      fail:
+        msg: |
+          sshpass is required for password-based SSH authentication.
+          Install: sudo apt install sshpass  OR  sudo dnf install sshpass
+          Or switch to SSH key auth and remove ansible_password from inventory.
+      when:
+        - sshpass_check.rc != 0
+        - hostvars[item].ansible_password is defined or hostvars[item].ansible_ssh_pass is defined
+      loop: "{{ groups['exit_nodes'] | default([]) + groups['ru_nodes'] | default([]) }}"
+
+    # One keypair per exit node (wg-keys/<hostname>_private.key)
+    - name: Generate exit node private keys
+      shell: "wg genkey > {{ playbook_dir }}/wg-keys/{{ item }}_private.key"
+      args:
+        creates: "{{ playbook_dir }}/wg-keys/{{ item }}_private.key"
+      loop: "{{ groups['exit_nodes'] | default([]) }}"
+
+    - name: Derive exit node public keys
+      shell: "wg pubkey < {{ playbook_dir }}/wg-keys/{{ item }}_private.key > {{ playbook_dir }}/wg-keys/{{ item }}_public.key"
+      args:
+        creates: "{{ playbook_dir }}/wg-keys/{{ item }}_public.key"
+      loop: "{{ groups['exit_nodes'] | default([]) }}"
+
+    # One keypair per ru_node per interface (wg-keys/<hostname>_<interface>_private.key)
+    - name: Generate RU node private keys
+      shell: "wg genkey > {{ playbook_dir }}/wg-keys/{{ item.ru_node }}_{{ item.ru_interface }}_private.key"
+      args:
+        creates: "{{ playbook_dir }}/wg-keys/{{ item.ru_node }}_{{ item.ru_interface }}_private.key"
+      loop: "{{ wg_connections }}"
+
+    - name: Derive RU node public keys
+      shell: "wg pubkey < {{ playbook_dir }}/wg-keys/{{ item.ru_node }}_{{ item.ru_interface }}_private.key > {{ playbook_dir }}/wg-keys/{{ item.ru_node }}_{{ item.ru_interface }}_public.key"
+      args:
+        creates: "{{ playbook_dir }}/wg-keys/{{ item.ru_node }}_{{ item.ru_interface }}_public.key"
+      loop: "{{ wg_connections }}"
+
+# ====================================================================
+# Play 2: Setup Exit Nodes (WireGuard Server + Cloak Server)
+# ====================================================================
+- name: Setup exit nodes
+  hosts: exit_nodes
+  become: yes
+  tags: [exit_nodes]
+  handlers:
+    - name: restart wg0
+      systemd:
+        name: wg-quick@wg0
+        state: restarted
+        daemon_reload: yes
+
+    - name: persist iptables
+      shell: iptables-save > /etc/iptables/rules.v4
+      changed_when: false
+
+    - name: restart cloak-server
+      systemd:
+        name: cloak-server
+        state: restarted
+        daemon_reload: yes
+  tasks:
+    - name: Install required packages
+      apt:
+        name:
+          - wireguard
+          - wireguard-tools
+          - iptables
+          - iptables-persistent
+          - wget
+        state: present
+        lock_timeout: 30
+
+    - name: Enable IP forwarding
+      sysctl:
+        name: "{{ item.key }}"
+        value: "{{ item.value }}"
+        sysctl_set: yes
+        reload: yes
+      loop:
+        - { key: 'net.ipv4.ip_forward', value: '1' }
+        - { key: 'net.ipv4.conf.all.forwarding', value: '1' }
+
+    - name: Create WireGuard directory
+      file:
+        path: /etc/wireguard
+        state: directory
+        mode: '0700'
+
+    - name: Set exit node private key
+      set_fact:
+        exit_privkey: "{{ lookup('file', playbook_dir + '/wg-keys/' + inventory_hostname + '_private.key') | trim }}"
+
+    - name: Build peer list for this exit node
+      set_fact:
+        exit_peers: >-
+          {{
+            exit_peers | default([]) + [{
+              'ru_node': item.ru_node,
+              'wg_ip': hostvars[item.ru_node]['wg_ip'],
+              'pubkey': lookup('file', playbook_dir + '/wg-keys/' + item.ru_node + '_' + item.ru_interface + '_public.key') | trim
+            }]
+          }}
+      loop: "{{ wg_connections | selectattr('exit_node', 'eq', inventory_hostname) | list }}"
+
+    - name: Deploy exit node WireGuard config
+      template:
+        src: "{{ playbook_dir }}/templates/wg-exit.conf.j2"
+        dest: /etc/wireguard/wg0.conf
+        mode: '0600'
+      notify: restart wg0
+
+    - name: Enable and start WireGuard on exit node
+      systemd:
+        name: wg-quick@wg0
+        enabled: yes
+        state: started
+        daemon_reload: yes
+
+    - name: Allow forwarding from each ru_node peer
+      iptables:
+        chain: FORWARD
+        in_interface: wg0
+        source: "{{ item.wg_ip }}/32"
+        jump: ACCEPT
+        state: present
+      loop: "{{ exit_peers }}"
+      loop_control:
+        label: "{{ item.ru_node }}"
+
+    - name: Allow forwarding to each ru_node peer
+      iptables:
+        chain: FORWARD
+        out_interface: wg0
+        destination: "{{ item.wg_ip }}/32"
+        jump: ACCEPT
+        state: present
+      loop: "{{ exit_peers }}"
+      loop_control:
+        label: "{{ item.ru_node }}"
+
+    - name: MASQUERADE outbound traffic on exit interface
+      iptables:
+        table: nat
+        chain: POSTROUTING
+        out_interface: "{{ ansible_default_ipv4.interface }}"
+        jump: MASQUERADE
+        state: present
+      notify: persist iptables
+
+    # --- Cloak Server Setup ---
+
+    - name: Download Cloak server binary
+      get_url:
+        url: https://github.com/cbeuw/Cloak/releases/download/v2.12.0/ck-server-linux-amd64-v2.12.0
+        dest: /usr/local/bin/ck-server
+        mode: '0755'
+
+    - name: Create Cloak config directory
+      file:
+        path: /etc/cloak
+        state: directory
+        mode: '0755'
+
+    - name: Create Cloak database directory
+      file:
+        path: /var/lib/cloak
+        state: directory
+        mode: '0755'
+
+    - name: Check if saved Cloak credentials exist locally
+      delegate_to: localhost
+      become: no
+      stat:
+        path: "{{ playbook_dir }}/wg-cloak-keys/{{ inventory_hostname }}_cloak_public.key"
+      register: _cloak_local_stat
+
+    - name: Generate Cloak keys
+      shell: /usr/local/bin/ck-server -key
+      register: _ck_key_output
+      changed_when: false
+      when: not _cloak_local_stat.stat.exists or (force_cloak_rekey | default(false) | bool)
+
+    - name: Generate Cloak UID
+      shell: /usr/local/bin/ck-server -uid
+      register: _ck_uid_output
+      changed_when: false
+      when: not _cloak_local_stat.stat.exists or (force_cloak_rekey | default(false) | bool)
+
+    - name: Save Cloak public key locally
+      delegate_to: localhost
+      become: no
+      copy:
+        content: "{{ _ck_key_output.stdout_lines[0].split()[-1] }}"
+        dest: "{{ playbook_dir }}/wg-cloak-keys/{{ inventory_hostname }}_cloak_public.key"
+        mode: '0600'
+      when: _ck_key_output is not skipped
+
+    - name: Save Cloak private key locally
+      delegate_to: localhost
+      become: no
+      copy:
+        content: "{{ _ck_key_output.stdout_lines[1].split()[-1] }}"
+        dest: "{{ playbook_dir }}/wg-cloak-keys/{{ inventory_hostname }}_cloak_private.key"
+        mode: '0600'
+      when: _ck_key_output is not skipped
+
+    - name: Save Cloak UID locally
+      delegate_to: localhost
+      become: no
+      copy:
+        content: "{{ _ck_uid_output.stdout.split()[-1] }}"
+        dest: "{{ playbook_dir }}/wg-cloak-keys/{{ inventory_hostname }}_cloak_uid"
+        mode: '0600'
+      when: _ck_uid_output is not skipped
+
+    - name: Set Cloak credential facts
+      set_fact:
+        cloak_public_key: "{{ lookup('file', playbook_dir + '/wg-cloak-keys/' + inventory_hostname + '_cloak_public.key') | trim }}"
+        cloak_private_key: "{{ lookup('file', playbook_dir + '/wg-cloak-keys/' + inventory_hostname + '_cloak_private.key') | trim }}"
+        cloak_uid: "{{ lookup('file', playbook_dir + '/wg-cloak-keys/' + inventory_hostname + '_cloak_uid') | trim }}"
+
+    - name: Deploy Cloak server config
+      copy:
+        content: |
+          {
+            "ProxyBook": {
+              "wireguard": ["udp", "127.0.0.1:{{ wg_listen_port }}"]
+            },
+            "BindAddr": [":{{ cloak_listen_port }}"],
+            "BypassUID": ["{{ cloak_uid }}"],
+            "RedirAddr": "www.bing.com:{{ cloak_listen_port }}",
+            "PrivateKey": "{{ cloak_private_key }}",
+            "DatabasePath": "/var/lib/cloak/userinfo.db",
+            "StreamTimeout": 300,
+            "KeepAlive": 15
+          }
+        dest: /etc/cloak/ckserver.json
+        mode: '0600'
+      notify: restart cloak-server
+
+    - name: Create Cloak server systemd service
+      copy:
+        content: |
+          [Unit]
+          Description=Cloak Server
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          Type=simple
+          ExecStart=/usr/local/bin/ck-server -c /etc/cloak/ckserver.json
+          Restart=on-failure
+          RestartSec=5
+          StandardOutput=journal
+          StandardError=journal
+
+          [Install]
+          WantedBy=multi-user.target
+        dest: /etc/systemd/system/cloak-server.service
+      notify: restart cloak-server
+
+    - name: Enable and start Cloak server
+      systemd:
+        name: cloak-server
+        enabled: yes
+        state: started
+        daemon_reload: yes
+
+# ====================================================================
+# Play 3: Setup RU Nodes (WireGuard Client + Cloak Client)
+# ====================================================================
+- name: Setup RU nodes
+  hosts: ru_nodes
+  become: yes
+  gather_facts: no
+  tags: [ru_nodes]
+  handlers:
+    # Handler order matters: restart Cloak before WireGuard.
+    - name: restart cloak clients
+      systemd:
+        name: "cloak-client-{{ item.ru_interface }}.service"
+        state: restarted
+        daemon_reload: yes
+      loop: "{{ my_connections }}"
+      loop_control:
+        label: "{{ item.ru_interface }}"
+
+    - name: restart wg interfaces
+      systemd:
+        name: "wg-quick@{{ item.ru_interface }}"
+        state: restarted
+        daemon_reload: yes
+      loop: "{{ my_connections }}"
+  tasks:
+    - name: Install required packages
+      apt:
+        name:
+          - wireguard
+          - wireguard-tools
+          - wget
+        state: present
+        lock_timeout: 30
+
+    - name: Create WireGuard directory
+      file:
+        path: /etc/wireguard
+        state: directory
+        mode: '0700'
+
+    # --- Cleanup stale WG/Cloak interfaces ---
+
+    - name: Build list of desired WG interfaces for this RU node
+      set_fact:
+        desired_wg_interfaces: "{{ wg_connections | selectattr('ru_node', 'eq', inventory_hostname) | map(attribute='ru_interface') | list }}"
+
+    - name: Find existing WireGuard config files
+      find:
+        paths: /etc/wireguard
+        patterns: 'wg*.conf'
+      register: existing_wg_configs
+
+    - name: Build list of existing WG interface names
+      set_fact:
+        existing_wg_interfaces: "{{ existing_wg_configs.files | map(attribute='path') | map('basename') | map('regex_replace', '\\.conf$', '') | list }}"
+
+    - name: Identify stale WG interfaces to remove
+      set_fact:
+        stale_wg_interfaces: "{{ existing_wg_interfaces | difference(desired_wg_interfaces) }}"
+
+    - name: Stop and disable stale WireGuard interfaces
+      systemd:
+        name: "wg-quick@{{ item }}"
+        enabled: no
+        state: stopped
+        daemon_reload: yes
+      loop: "{{ stale_wg_interfaces }}"
+      failed_when: false
+
+    - name: Stop and disable stale Cloak client services
+      systemd:
+        name: "cloak-client-{{ item }}.service"
+        enabled: no
+        state: stopped
+      loop: "{{ stale_wg_interfaces }}"
+      failed_when: false
+
+    - name: Remove stale WireGuard config files
+      file:
+        path: "/etc/wireguard/{{ item }}.conf"
+        state: absent
+      loop: "{{ stale_wg_interfaces }}"
+
+    - name: Remove stale Cloak client configs
+      file:
+        path: "/etc/cloak/ckclient-{{ item }}.json"
+        state: absent
+      loop: "{{ stale_wg_interfaces }}"
+
+    - name: Remove stale Cloak client systemd services
+      file:
+        path: "/etc/systemd/system/cloak-client-{{ item }}.service"
+        state: absent
+      loop: "{{ stale_wg_interfaces }}"
+
+    - name: Remove stale wg-quick drop-in directories
+      file:
+        path: "/etc/systemd/system/wg-quick@{{ item }}.service.d"
+        state: absent
+      loop: "{{ stale_wg_interfaces }}"
+
+    - name: Reload systemd after removing stale units
+      systemd:
+        daemon_reload: yes
+      when: stale_wg_interfaces | length > 0
+
+    # --- Cloak Client Setup ---
+
+    - name: Download Cloak client binary
+      get_url:
+        url: https://github.com/cbeuw/Cloak/releases/download/v2.12.0/ck-client-linux-amd64-v2.12.0
+        dest: /usr/local/bin/ck-client
+        mode: '0755'
+
+    - name: Create Cloak config directory
+      file:
+        path: /etc/cloak
+        state: directory
+        mode: '0755'
+
+    - name: Build enriched connection list for this RU node
+      set_fact:
+        my_connections: >-
+          {{
+            my_connections | default([]) + [{
+              'ru_node': item.ru_node,
+              'exit_node': item.exit_node,
+              'ru_interface': item.ru_interface,
+              'failover_priority': item.failover_priority | default(1),
+              'privkey': lookup('file', playbook_dir + '/wg-keys/' + item.ru_node + '_' + item.ru_interface + '_private.key') | trim,
+              'exit_pubkey': lookup('file', playbook_dir + '/wg-keys/' + item.exit_node + '_public.key') | trim,
+              'exit_host': hostvars[item.exit_node]['ansible_host'],
+              'exit_wg_ip': hostvars[item.exit_node]['wg_ip'],
+              'cloak_public_key': lookup('file', playbook_dir + '/wg-cloak-keys/' + item.exit_node + '_cloak_public.key') | trim,
+              'cloak_uid': lookup('file', playbook_dir + '/wg-cloak-keys/' + item.exit_node + '_cloak_uid') | trim,
+              'cloak_local_port': (wg_listen_port | int) + (item.ru_interface | regex_replace('^wg', '') | int)
+            }]
+          }}
+      loop: "{{ wg_connections | selectattr('ru_node', 'eq', inventory_hostname) | list }}"
+
+    - name: Deploy Cloak client configs
+      copy:
+        content: |
+          {
+            "Transport": "direct",
+            "ProxyMethod": "wireguard",
+            "EncryptionMethod": "plain",
+            "UID": "{{ item.cloak_uid }}",
+            "PublicKey": "{{ item.cloak_public_key }}",
+            "ServerName": "www.bing.com",
+            "NumConn": 4,
+            "BrowserSig": "chrome",
+            "StreamTimeout": 300,
+            "KeepAlive": 15
+          }
+        dest: "/etc/cloak/ckclient-{{ item.ru_interface }}.json"
+        mode: '0600'
+      loop: "{{ my_connections }}"
+      loop_control:
+        label: "{{ item.ru_interface }}"
+      notify: restart cloak clients
+
+    - name: Create Cloak client systemd services
+      copy:
+        content: |
+          [Unit]
+          Description=Cloak Client ({{ item.ru_interface }} -> {{ item.exit_node }})
+          After=network-online.target
+          Before=wg-quick@{{ item.ru_interface }}.service
+          Wants=network-online.target
+
+          [Service]
+          Type=simple
+          ExecStart=/usr/local/bin/ck-client -u -c /etc/cloak/ckclient-{{ item.ru_interface }}.json -s {{ item.exit_host }} -l {{ item.cloak_local_port }}
+          Restart=on-failure
+          RestartSec=5
+          StandardOutput=journal
+          StandardError=journal
+
+          [Install]
+          WantedBy=multi-user.target
+        dest: "/etc/systemd/system/cloak-client-{{ item.ru_interface }}.service"
+      loop: "{{ my_connections }}"
+      loop_control:
+        label: "{{ item.ru_interface }}"
+      notify: restart cloak clients
+
+    - name: Create wg-quick drop-in directory for Cloak dependency
+      file:
+        path: "/etc/systemd/system/wg-quick@{{ item.ru_interface }}.service.d"
+        state: directory
+        mode: '0755'
+      loop: "{{ my_connections }}"
+      loop_control:
+        label: "{{ item.ru_interface }}"
+
+    - name: Deploy wg-quick Cloak dependency override
+      copy:
+        content: |
+          [Unit]
+          Requires=cloak-client-{{ item.ru_interface }}.service
+          After=cloak-client-{{ item.ru_interface }}.service
+        dest: "/etc/systemd/system/wg-quick@{{ item.ru_interface }}.service.d/cloak.conf"
+        mode: '0644'
+      loop: "{{ my_connections }}"
+      loop_control:
+        label: "{{ item.ru_interface }}"
+      notify: restart wg interfaces
+
+    - name: Enable and start Cloak client services
+      systemd:
+        name: "cloak-client-{{ item.ru_interface }}.service"
+        enabled: yes
+        state: started
+        daemon_reload: yes
+      loop: "{{ my_connections }}"
+      loop_control:
+        label: "{{ item.ru_interface }}"
+
+    - name: Wait for Cloak clients to initialize
+      wait_for:
+        timeout: 3
+
+    # --- WireGuard Client Setup ---
+
+    - name: Deploy RU node WireGuard interface configs
+      template:
+        src: "{{ playbook_dir }}/templates/wg-ru.conf.j2"
+        dest: "/etc/wireguard/{{ item.ru_interface }}.conf"
+        mode: '0600'
+      loop: "{{ my_connections }}"
+      notify: restart wg interfaces
+
+    - name: Enable and start WireGuard interfaces
+      systemd:
+        name: "wg-quick@{{ item.ru_interface }}"
+        enabled: yes
+        state: started
+        daemon_reload: yes
+      loop: "{{ my_connections }}"
+
+# ====================================================================
+# Play 4: Verification
+# ====================================================================
+- name: Verify WireGuard and Cloak tunnels
+  hosts: "exit_nodes:ru_nodes"
+  become: yes
+  gather_facts: no
+  tags: [verify]
+  tasks:
+    - name: Check WireGuard status
+      command: wg show
+      register: wg_status
+      changed_when: false
+
+    - name: Check Cloak server status (exit nodes)
+      command: systemctl is-active cloak-server.service
+      register: cloak_server_status
+      changed_when: false
+      failed_when: false
+      when: inventory_hostname in groups.get('exit_nodes', [])
+
+    - name: Check Cloak client status (RU nodes)
+      command: "systemctl is-active cloak-client-{{ item.ru_interface }}.service"
+      register: cloak_client_statuses
+      changed_when: false
+      failed_when: false
+      when: inventory_hostname in groups.get('ru_nodes', [])
+      loop: "{{ wg_connections | selectattr('ru_node', 'eq', inventory_hostname) | list }}"
+      loop_control:
+        label: "{{ item.ru_interface }}"
+
+    - name: Show status
+      debug:
+        msg: |
+          Host: {{ inventory_hostname }}
+          {{ wg_status.stdout }}
+          {% if cloak_server_status is defined and cloak_server_status is not skipped %}
+          Cloak Server: {{ cloak_server_status.stdout }}
+          {% endif %}
+          {% if cloak_client_statuses is defined and cloak_client_statuses.results is defined %}
+          {% for result in cloak_client_statuses.results %}
+          {% if result is not skipped %}
+          Cloak Client ({{ result.item.ru_interface }}): {{ result.stdout }}
+          {% endif %}
+          {% endfor %}
+          {% endif %}

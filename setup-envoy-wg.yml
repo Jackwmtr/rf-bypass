@@ -1,0 +1,650 @@
+---
+# Ansible Playbook: install Envoy and route Envoy-owned traffic via WireGuard
+#
+# Usage:
+#   ansible-playbook -i inventory.ini setup-envoy-wg.yml
+#   ansible-playbook -i inventory.ini setup-envoy-wg.yml --tags envoy
+#   ansible-playbook -i inventory.ini setup-envoy-wg.yml --tags verify
+
+- name: Setup Envoy on RU nodes with WireGuard policy routing
+  hosts: ru_nodes
+  become: yes
+  tags: [envoy]
+  vars:
+    envoy_user: envoy
+    envoy_group: envoy
+    envoy_config_dir: /etc/envoy
+    envoy_config_path: /etc/envoy/envoy.yaml
+    envoy_service_path: /etc/systemd/system/envoy.service
+    envoy_policy_script_path: /usr/local/sbin/envoy-wg-policy.sh
+    envoy_policy_service_path: /etc/systemd/system/envoy-wg-policy.service
+    envoy_mark: 1
+    envoy_route_table: 100
+    envoy_rule_priority: 10000
+    envoy_apt_suite: jammy
+    # wg_load_balance: per-host toggle (default: true = multipath load balancing).
+    # Set wg_load_balance=false in inventory for active-standby (lowest metric wins).
+    # Multipath hash policy for load balancing across WG tunnels.
+    # 1 = L4 (per-connection distribution via src/dst port + IP)
+    # 0 = L3 (per-destination-IP stickiness, use if IP-pinned sessions break)
+    # Runtime-switchable: sysctl -w net.ipv4.fib_multipath_hash_policy=N
+    envoy_multipath_hash_policy: 1
+    # Domain allowlist — parsed from resources.txt (same source as PAC).
+    # Optional proxy-only.txt adds domains allowed through proxy but not in PAC.
+    envoy_resources_file: "{{ playbook_dir }}/resources/resources.txt"
+    envoy_proxy_only_file: "{{ playbook_dir }}/resources/proxy-only.txt"
+    _envoy_raw_entries: >-
+      {{
+        lookup('file', envoy_resources_file)
+        .splitlines()
+        | map('trim')
+        | reject('equalto', '')
+        | reject('match', '^#')
+        | unique
+        | list
+      }}
+    _envoy_proxy_only_raw: "{{ lookup('file', envoy_proxy_only_file, errors='ignore') | default('') }}"
+    _envoy_proxy_only_entries: >-
+      {{
+        _envoy_proxy_only_raw.splitlines()
+        | map('trim')
+        | reject('equalto', '')
+        | reject('match', '^#')
+        | unique
+        | list
+        if _envoy_proxy_only_raw | length > 0
+        else []
+      }}
+    envoy_all_domain_entries: "{{ (_envoy_raw_entries + _envoy_proxy_only_entries) | unique | list }}"
+    envoy_exact_domains: "{{ envoy_all_domain_entries | reject('search', '[*?]') | list }}"
+    envoy_glob_patterns: "{{ envoy_all_domain_entries | select('search', '[*?]') | list }}"
+    envoy_bypass_cidrs:
+      - 127.0.0.0/8
+      - 10.0.0.0/8
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+    envoy_required_packages:
+      - ca-certificates
+      - curl
+      - gpg
+      - iproute2
+      - iptables
+      - apt-transport-https
+  handlers:
+    # Order matters: policy routing must be up before watchdog adds its routes,
+    # otherwise policy restart wipes the watchdog's metric-5 multipath route.
+    - name: restart envoy-wg-policy
+      systemd:
+        name: envoy-wg-policy.service
+        state: restarted
+        daemon_reload: yes
+    - name: manage wg-failover-watch
+      vars:
+        _ru_conns: "{{ wg_connections | selectattr('ru_node', 'eq', inventory_hostname) | list }}"
+      systemd:
+        name: wg-failover-watch.service
+        enabled: "{{ _ru_conns | length > 1 }}"
+        state: "{{ 'restarted' if _ru_conns | length > 1 else 'stopped' }}"
+        daemon_reload: yes
+    - name: restart envoy
+      systemd:
+        name: envoy.service
+        state: restarted
+        daemon_reload: yes
+  tasks:
+    - name: Identify primary WireGuard connection for this RU node
+      set_fact:
+        # Monitor-only tunnels are excluded — the metric-1000 fallback and the
+        # /32-host-route pinning must point at a tunnel that actually carries traffic.
+        _primary_conn: "{{ wg_connections | selectattr('ru_node', 'eq', inventory_hostname) | rejectattr('monitor_only', 'defined') | sort(attribute='failover_priority') | first }}"
+
+    - name: Set connection-derived routing vars
+      set_fact:
+        envoy_wg_interface: "{{ _primary_conn.ru_interface }}"
+
+    - name: Set multipath hash policy for WG tunnel load balancing
+      sysctl:
+        name: net.ipv4.fib_multipath_hash_policy
+        value: "{{ envoy_multipath_hash_policy }}"
+        sysctl_set: yes
+        reload: yes
+
+    - name: Check installed bootstrap packages
+      command: "dpkg-query -W -f='${Status}' {{ item }}"
+      register: bootstrap_package_checks
+      changed_when: false
+      failed_when: false
+      loop: "{{ envoy_required_packages }}"
+
+    - name: Collect missing bootstrap packages
+      set_fact:
+        envoy_missing_bootstrap_packages: "{{ bootstrap_package_checks.results | rejectattr('stdout', 'search', 'install ok installed') | map(attribute='item') | list }}"
+
+    - name: Install missing bootstrap packages
+      apt:
+        name: "{{ envoy_missing_bootstrap_packages }}"
+        state: present
+        update_cache: yes
+        lock_timeout: 30
+      when: envoy_missing_bootstrap_packages | length > 0
+
+    - name: Create apt keyrings directory
+      file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Download Envoy signing key
+      get_url:
+        url: https://apt.envoyproxy.io/signing.key
+        dest: /tmp/envoy-signing.key
+        mode: "0644"
+
+    - name: Convert Envoy signing key to keyring
+      command: gpg --dearmor -o /etc/apt/keyrings/envoy-keyring.gpg /tmp/envoy-signing.key
+      args:
+        creates: /etc/apt/keyrings/envoy-keyring.gpg
+
+    - name: Configure Envoy apt repository
+      copy:
+        dest: /etc/apt/sources.list.d/envoy.list
+        mode: "0644"
+        content: |
+          deb [arch={{ ansible_architecture | replace('x86_64', 'amd64') }} signed-by=/etc/apt/keyrings/envoy-keyring.gpg] https://apt.envoyproxy.io {{ envoy_apt_suite }} main
+
+    - name: Check if envoy package is installed
+      command: "dpkg-query -W -f='${Status}' envoy"
+      register: envoy_package_check
+      changed_when: false
+      failed_when: false
+
+    - name: Install envoy package
+      apt:
+        name: envoy
+        state: present
+        update_cache: yes
+        lock_timeout: 30
+      when: "'install ok installed' not in envoy_package_check.stdout"
+
+    - name: Ensure envoy group exists
+      group:
+        name: "{{ envoy_group }}"
+        system: yes
+        state: present
+
+    - name: Ensure envoy user exists
+      user:
+        name: "{{ envoy_user }}"
+        group: "{{ envoy_group }}"
+        system: yes
+        shell: /usr/sbin/nologin
+        create_home: no
+        state: present
+
+    - name: Create Envoy config directory
+      file:
+        path: "{{ envoy_config_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Create Envoy config
+      template:
+        src: "{{ playbook_dir }}/templates/envoy.yaml.j2"
+        dest: "{{ envoy_config_path }}"
+        owner: root
+        group: root
+        mode: "0644"
+      notify: restart envoy
+
+    - name: Validate Envoy config
+      command: "envoy --mode validate -c {{ envoy_config_path }}"
+      changed_when: false
+
+    - name: Create Envoy systemd unit
+      copy:
+        dest: "{{ envoy_service_path }}"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Envoy Dynamic Forward Proxy
+          After=network-online.target envoy-wg-policy.service
+          Wants=network-online.target envoy-wg-policy.service
+
+          [Service]
+          Type=simple
+          User={{ envoy_user }}
+          Group={{ envoy_group }}
+          ExecStart=/usr/bin/envoy -c {{ envoy_config_path }}
+          Restart=on-failure
+          RestartSec=5
+          LimitNOFILE=65535
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: restart envoy
+
+    - name: Create policy routing helper script
+      copy:
+        dest: "{{ envoy_policy_script_path }}"
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          set -eu
+
+          ACTION="${1:-apply}"
+          ENVOY_UID="$(id -u {{ envoy_user }})"
+
+          detect_main_route() {
+            ip route get "$1" | awk '
+              {
+                for (i = 1; i <= NF; i++) {
+                  if ($i == "via") {
+                    print "via " $(i + 1)
+                  }
+                  if ($i == "dev") {
+                    print "dev " $(i + 1)
+                  }
+                }
+              }
+            ' | paste -sd' ' -
+          }
+
+          add_rule() {
+            ip rule add pref {{ envoy_rule_priority }} fwmark {{ envoy_mark }} table {{ envoy_route_table }}
+          }
+
+          del_rule() {
+            while ip rule show | grep -q "^{{ envoy_rule_priority }}:.*fwmark 0x{{ '%x' | format(envoy_mark) }} lookup {{ envoy_route_table }}"; do
+              ip rule del pref {{ envoy_rule_priority }} fwmark {{ envoy_mark }} table {{ envoy_route_table }}
+            done
+            while ip rule show | grep -q "fwmark {{ envoy_mark }} lookup {{ envoy_route_table }}"; do
+              ip rule del fwmark {{ envoy_mark }} table {{ envoy_route_table }}
+            done
+          }
+
+          add_route() {
+            # Default fallback first — ip route replace is atomic, no traffic gap.
+            # Watchdog multipath route (metric 5) takes priority when tunnels are healthy.
+            ip route replace default dev {{ _primary_conn.ru_interface }} metric 1000 table {{ envoy_route_table }}
+            {% for conn in wg_connections | selectattr('ru_node', 'eq', inventory_hostname) | list %}
+            MAIN_ROUTE="$(detect_main_route {{ hostvars[conn.exit_node]['ansible_host'] }})"
+            [ -n "$MAIN_ROUTE" ] && \
+              ip route replace {{ hostvars[conn.exit_node]['ansible_host'] }}/32 $MAIN_ROUTE table {{ envoy_route_table }}
+            {% endfor %}
+          }
+
+          del_route() {
+            # Removes /32 host routes only. Called in both apply (stale cleanup before
+            # add_route re-adds them) and remove. Default routes handled separately.
+            {% for conn in wg_connections | selectattr('ru_node', 'eq', inventory_hostname) | list %}
+            ip route del {{ hostvars[conn.exit_node]['ansible_host'] }}/32 table {{ envoy_route_table }} 2>/dev/null || true
+            {% endfor %}
+          }
+
+          del_default_routes() {
+            # Only the metric-1000 fallback — this script's own route.
+            # Watchdog-owned routes (metric 5 multipath, per-tunnel metric routes)
+            # are left untouched; wg-failover-watch manages them independently.
+            ip route del default dev {{ _primary_conn.ru_interface }} metric 1000 table {{ envoy_route_table }} 2>/dev/null || true
+          }
+
+          add_mark_rule() {
+            {% for cidr in envoy_bypass_cidrs %}
+            iptables -t mangle -C OUTPUT -m owner --uid-owner "$ENVOY_UID" -d {{ cidr }} -j RETURN 2>/dev/null || \
+              iptables -t mangle -A OUTPUT -m owner --uid-owner "$ENVOY_UID" -d {{ cidr }} -j RETURN
+            {% endfor %}
+            iptables -t mangle -C OUTPUT -m owner --uid-owner "$ENVOY_UID" -j MARK --set-mark {{ envoy_mark }} 2>/dev/null || \
+              iptables -t mangle -A OUTPUT -m owner --uid-owner "$ENVOY_UID" -j MARK --set-mark {{ envoy_mark }}
+          }
+
+          add_snat_rule() {
+            # Unified SNAT for all wg+-egress packets marked {{ envoy_mark }}.
+            # Covers envoy-local traffic (marked in mangle OUTPUT) and
+            # GRE-forwarded traffic (marked in mangle PREROUTING by
+            # gre-forward-policy). Single rule, mark-based match.
+            iptables -t nat -C POSTROUTING -o wg+ -m mark --mark {{ envoy_mark }} -j SNAT --to-source {{ wg_ip }} 2>/dev/null || \
+              iptables -t nat -A POSTROUTING -o wg+ -m mark --mark {{ envoy_mark }} -j SNAT --to-source {{ wg_ip }}
+          }
+
+          del_snat_rule() {
+            while iptables -t nat -C POSTROUTING -o wg+ -m mark --mark {{ envoy_mark }} -j SNAT --to-source {{ wg_ip }} 2>/dev/null; do
+              iptables -t nat -D POSTROUTING -o wg+ -m mark --mark {{ envoy_mark }} -j SNAT --to-source {{ wg_ip }}
+            done
+          }
+
+          del_mark_rule() {
+            {% for cidr in envoy_bypass_cidrs %}
+            while iptables -t mangle -C OUTPUT -m owner --uid-owner "$ENVOY_UID" -d {{ cidr }} -j RETURN 2>/dev/null; do
+              iptables -t mangle -D OUTPUT -m owner --uid-owner "$ENVOY_UID" -d {{ cidr }} -j RETURN
+            done
+            {% endfor %}
+            while iptables -t mangle -C OUTPUT -m owner --uid-owner "$ENVOY_UID" -j MARK --set-mark {{ envoy_mark }} 2>/dev/null; do
+              iptables -t mangle -D OUTPUT -m owner --uid-owner "$ENVOY_UID" -j MARK --set-mark {{ envoy_mark }}
+            done
+          }
+
+          case "$ACTION" in
+            apply)
+              del_snat_rule
+              del_mark_rule
+              del_rule
+              del_route   # stale /32 cleanup
+              add_route   # default via replace (no gap), then /32 routes
+              add_rule
+              add_mark_rule
+              add_snat_rule
+              ip route flush cache
+              ;;
+            remove)
+              del_snat_rule
+              del_mark_rule
+              del_rule
+              del_default_routes  # metric-1000 fallback only; watchdog routes untouched
+              del_route           # /32 host routes
+              ip route flush cache
+              ;;
+            *)
+              echo "Usage: $0 [apply|remove]" >&2
+              exit 1
+              ;;
+          esac
+      notify: restart envoy-wg-policy
+
+    - name: Create Envoy policy routing systemd unit
+      copy:
+        dest: "{{ envoy_policy_service_path }}"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Policy routing for Envoy via WireGuard
+          After=network-online.target{% for conn in wg_connections | selectattr('ru_node', 'eq', inventory_hostname) | list %} cloak-client-{{ conn.ru_interface }}.service wg-quick@{{ conn.ru_interface }}.service{% endfor %}
+
+          Wants=network-online.target{% for conn in wg_connections | selectattr('ru_node', 'eq', inventory_hostname) | list %} cloak-client-{{ conn.ru_interface }}.service wg-quick@{{ conn.ru_interface }}.service{% endfor %}
+
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart={{ envoy_policy_script_path }} apply
+          ExecStop={{ envoy_policy_script_path }} remove
+          # --no-block is REQUIRED: wg-failover-watch has After=this.service, so
+          # a blocking try-restart deadlocks (ExecStartPost waits for watchdog,
+          # watchdog waits for this service to finish activating).
+          ExecStartPost=-/bin/systemctl --no-block try-restart wg-failover-watch.service
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: restart envoy-wg-policy
+
+    - name: Enable and start Envoy policy routing
+      systemd:
+        name: envoy-wg-policy.service
+        enabled: yes
+        state: started
+        daemon_reload: yes
+
+    - name: Enable and start Envoy
+      systemd:
+        name: envoy.service
+        enabled: yes
+        state: started
+        daemon_reload: yes
+
+    - name: Deploy wg-failover-watch script
+      copy:
+        dest: /usr/local/sbin/wg-failover-watch.sh
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          # WireGuard tunnel watchdog — managed by Ansible.
+          # Active only on ru_nodes with multiple exit connections.
+          # Checks each tunnel every 10 s via ping.
+          {% set _ru_conns = wg_connections | selectattr('ru_node', 'eq', inventory_hostname) | sort(attribute='failover_priority') | list %}
+          {# Routed conns drive route installation; monitor-only conns are pinged
+             for liveness but never appear in any metric / multipath / fallback route. #}
+          {% set _routed_conns = _ru_conns | rejectattr('monitor_only', 'defined') | list %}
+          {% if wg_load_balance | default(true) | bool %}
+          # Mode: LOAD BALANCE — multipath route (metric 5) with weighted nexthops.
+          {% else %}
+          # Mode: ACTIVE-STANDBY — per-tunnel metric routes (priority × 10). Lowest metric wins.
+          {% endif %}
+          # Monitor-only tunnels (monitor_only: true in wg.yml) are pinged for
+          # UP/DOWN logging but are never added to any route.
+          # On SIGTERM: removes managed routes. Metric-1000 fallback stays active.
+          TABLE={{ envoy_route_table }}
+
+          {% for conn in _ru_conns %}
+          STATE_{{ conn.ru_interface }}=0
+          {% endfor %}
+
+          {% if wg_load_balance | default(true) | bool %}
+          METRIC=5
+
+          cleanup() {
+            ip route del default metric $METRIC table $TABLE 2>/dev/null || true
+            ip route flush cache
+            logger -t wg-failover "watchdog stopped — multipath route removed, metric-1000 fallback active"
+            exit 0
+          }
+          trap cleanup TERM
+
+          rebuild_route() {
+            NEXTHOPS=""
+            {% for conn in _routed_conns %}
+            [ "$STATE_{{ conn.ru_interface }}" = "1" ] && \
+              NEXTHOPS="$NEXTHOPS nexthop dev {{ conn.ru_interface }} weight {{ conn.weight | default(1) }}"
+            {% endfor %}
+
+            if [ -n "$NEXTHOPS" ]; then
+              ip route replace default metric $METRIC table $TABLE $NEXTHOPS
+            else
+              ip route del default metric $METRIC table $TABLE 2>/dev/null || true
+            fi
+            ip route flush cache
+          }
+          {% else %}
+          cleanup() {
+            {% for conn in _routed_conns %}
+            ip route del default dev {{ conn.ru_interface }} metric {{ conn.failover_priority * 10 }} table $TABLE 2>/dev/null || true
+            {% endfor %}
+            ip route flush cache
+            logger -t wg-failover "watchdog stopped — metric routes removed, metric-1000 fallback active"
+            exit 0
+          }
+          trap cleanup TERM
+
+          rebuild_route() {
+            {% for conn in _routed_conns %}
+            {% set metric = conn.failover_priority * 10 %}
+            if [ "$STATE_{{ conn.ru_interface }}" = "1" ]; then
+              ip route show table $TABLE | grep -qE "^default dev {{ conn.ru_interface }} .* metric {{ metric }}( |$)" || {
+                ip route replace default dev {{ conn.ru_interface }} metric {{ metric }} table $TABLE
+                ip route flush cache
+                logger -t wg-failover "{{ conn.ru_interface }} UP: metric {{ metric }} route active"
+              }
+            else
+              ip route show table $TABLE | grep -qE "^default dev {{ conn.ru_interface }} .* metric {{ metric }}( |$)" && {
+                ip route del default dev {{ conn.ru_interface }} metric {{ metric }} table $TABLE
+                ip route flush cache
+                logger -t wg-failover "{{ conn.ru_interface }} DOWN: metric {{ metric }} route removed"
+              }
+            fi
+            {% endfor %}
+          }
+          {% endif %}
+
+          # Self-healing: re-add policy routing primitives if they vanish
+          # (e.g. after a network subsystem restart or interface event).
+          ENVOY_UID="$(id -u {{ envoy_user }})"
+          ensure_policy() {
+            # ip rule for fwmark 0x1
+            ip rule show | grep -q "fwmark 0x{{ '%x' | format(envoy_mark) }} lookup {{ envoy_route_table }}" || {
+              ip rule add pref {{ envoy_rule_priority }} fwmark {{ envoy_mark }} table {{ envoy_route_table }}
+              logger -t wg-failover "HEAL: re-added fwmark 0x{{ '%x' | format(envoy_mark) }} ip rule"
+            }
+            # metric-1000 fallback route
+            ip route show table {{ envoy_route_table }} | grep -q "metric 1000" || {
+              ip route replace default dev {{ _primary_conn.ru_interface }} metric 1000 table {{ envoy_route_table }}
+              logger -t wg-failover "HEAL: re-added metric 1000 fallback route"
+            }
+            {% if wg_load_balance | default(true) | bool %}
+            # metric-$METRIC multipath route (wiped e.g. by envoy-wg-policy restart).
+            # Trigger only on routed-conn state — monitor-only flaps must not cause a rebuild.
+            if [ "$STATE_{{ _routed_conns[0].ru_interface }}"{% for conn in _routed_conns[1:] %}"$STATE_{{ conn.ru_interface }}"{% endfor %} != "{% for conn in _routed_conns %}0{% endfor %}" ]; then
+              ip route show table $TABLE | grep -q "metric $METRIC" || {
+                rebuild_route
+                logger -t wg-failover "HEAL: re-added metric $METRIC multipath route"
+              }
+            fi
+            {% endif %}
+            # iptables mangle mark
+            iptables -t mangle -C OUTPUT -m owner --uid-owner "$ENVOY_UID" -j MARK --set-mark {{ envoy_mark }} 2>/dev/null || {
+              {% for cidr in envoy_bypass_cidrs %}
+              iptables -t mangle -C OUTPUT -m owner --uid-owner "$ENVOY_UID" -d {{ cidr }} -j RETURN 2>/dev/null || \
+                iptables -t mangle -A OUTPUT -m owner --uid-owner "$ENVOY_UID" -d {{ cidr }} -j RETURN
+              {% endfor %}
+              iptables -t mangle -A OUTPUT -m owner --uid-owner "$ENVOY_UID" -j MARK --set-mark {{ envoy_mark }}
+              logger -t wg-failover "HEAL: re-added iptables mangle mark rules"
+            }
+            # Unified SNAT rule (mark-based, covers envoy + GRE-forwarded traffic)
+            iptables -t nat -C POSTROUTING -o wg+ -m mark --mark {{ envoy_mark }} -j SNAT --to-source {{ wg_ip }} 2>/dev/null || {
+              iptables -t nat -A POSTROUTING -o wg+ -m mark --mark {{ envoy_mark }} -j SNAT --to-source {{ wg_ip }}
+              logger -t wg-failover "HEAL: re-added unified SNAT rule"
+            }
+            # wg-probe-policy primitives — defensive heal. netplan apply
+            # (triggered by setup-gre-forward.yml or manual operator action) wipes
+            # ip rules / iptables that aren't declared in netplan, including the
+            # per-tunnel probe policy routing. setup-gre-forward.yml notifies the
+            # service explicitly via Ansible handler; this heal covers everything
+            # else (manual netplan apply, future plays, partial reboots).
+            if systemctl is-enabled --quiet wg-probe-policy.service 2>/dev/null; then
+              # Expected: one ip rule per probe (priority 10100 + last_octet of exit wg_ip).
+              EXPECTED_PROBES={{ _ru_conns | length }}
+              # Probe fwmarks are 0x1X (mark_base=0x10 + last_octet 2..15) — at
+              # least one hex digit AFTER the leading 0x1, so this excludes
+              # envoy's 0x1 (single-digit) and GRE's 0x2.
+              # `grep -c` always prints a count (incl. 0). It returns rc=1 on
+              # zero matches; with `|| echo 0` after it, dash treats the
+              # captured stdout as "0\n0" → numeric `[ -lt ]` fails with
+              # "Illegal number". Suppress the rc=1 with `|| true` and keep
+              # only grep's own output.
+              ACTUAL_PROBES=$(ip rule show | grep -cE 'fwmark 0x1[0-9a-f]+ lookup' || true)
+              if [ "${ACTUAL_PROBES:-0}" -lt "$EXPECTED_PROBES" ]; then
+                systemctl restart wg-probe-policy.service 2>/dev/null && \
+                  logger -t wg-failover "HEAL: wg-probe-policy primitives missing (found $ACTUAL_PROBES of $EXPECTED_PROBES rules) — restarted service"
+              fi
+            fi
+          }
+
+          while true; do
+            CHANGED=0
+            {% for conn in _ru_conns %}
+            if ping -c 2 -W 3 -I {{ conn.ru_interface }} {{ hostvars[conn.exit_node]['wg_ip'] }} >/dev/null 2>&1; then
+              if [ "$STATE_{{ conn.ru_interface }}" != "1" ]; then
+                STATE_{{ conn.ru_interface }}=1
+                CHANGED=1
+                logger -t wg-failover "{{ conn.ru_interface }} UP"
+              fi
+            else
+              if [ "$STATE_{{ conn.ru_interface }}" != "0" ]; then
+                STATE_{{ conn.ru_interface }}=0
+                CHANGED=1
+                logger -t wg-failover "{{ conn.ru_interface }} DOWN"
+              fi
+            fi
+            {% endfor %}
+
+            {% if wg_load_balance | default(true) | bool %}
+            [ "$CHANGED" = "1" ] && rebuild_route
+            {% else %}
+            rebuild_route
+            {% endif %}
+
+            ensure_policy
+
+            sleep 10 &
+            wait $!
+          done
+      notify: manage wg-failover-watch
+
+    - name: Create wg-failover-watch systemd unit
+      copy:
+        dest: /etc/systemd/system/wg-failover-watch.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=WireGuard tunnel failover watchdog
+          After=network-online.target{% for conn in wg_connections | selectattr('ru_node', 'eq', inventory_hostname) | list %} cloak-client-{{ conn.ru_interface }}.service wg-quick@{{ conn.ru_interface }}.service{% endfor %} envoy-wg-policy.service
+          Wants=network-online.target{% for conn in wg_connections | selectattr('ru_node', 'eq', inventory_hostname) | list %} cloak-client-{{ conn.ru_interface }}.service wg-quick@{{ conn.ru_interface }}.service{% endfor %} envoy-wg-policy.service
+
+          [Service]
+          Type=simple
+          ExecStart=/usr/local/sbin/wg-failover-watch.sh
+          Restart=on-failure
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: manage wg-failover-watch
+
+- name: Verify Envoy and policy routing
+  hosts: ru_nodes
+  become: yes
+  gather_facts: no
+  tags: [verify]
+  tasks:
+    - name: Check envoy service state
+      command: systemctl is-active envoy.service
+      register: envoy_service_state
+      changed_when: false
+
+    - name: Check policy routing service state
+      command: systemctl is-active envoy-wg-policy.service
+      register: envoy_policy_state
+      changed_when: false
+
+    - name: Check envoy listeners
+      command: ss -ltnp
+      register: envoy_listeners
+      changed_when: false
+
+    - name: Check ip rules
+      command: ip rule show
+      register: ip_rule_output
+      changed_when: false
+
+    - name: Check routing table 100
+      command: ip route show table 100
+      register: route_table_output
+      changed_when: false
+
+    - name: Check mangle rules
+      command: iptables -t mangle -S OUTPUT
+      register: mangle_output
+      changed_when: false
+
+    - name: Show verification summary
+      debug:
+        msg: |
+          envoy.service: {{ envoy_service_state.stdout }}
+          envoy-wg-policy.service: {{ envoy_policy_state.stdout }}
+          listeners:
+          {{ envoy_listeners.stdout }}
+          ip rules:
+          {{ ip_rule_output.stdout }}
+          route table 100:
+          {{ route_table_output.stdout }}
+          mangle OUTPUT:
+          {{ mangle_output.stdout }}

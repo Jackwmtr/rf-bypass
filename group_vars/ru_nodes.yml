@@ -1,0 +1,7 @@
+---
+# SSH user and sudo password for RU nodes.
+# Export both in your shell before running playbooks that target ru_nodes:
+#   export RU_SSH_USER=your.username
+#   export RU_BECOME_PASS='...'
+ansible_user: "{{ lookup('env', 'RU_SSH_USER') }}"
+ansible_become_password: "{{ lookup('env', 'RU_BECOME_PASS') }}"

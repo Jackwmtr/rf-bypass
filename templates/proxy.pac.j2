@@ -1,0 +1,74 @@
+function FindProxyForURL(url, host) {
+  var resolved_ip;
+
+  if (
+    isPlainHostName(host)
+{% for cidr in pac_direct_cidrs %}
+    || isInNet(host, "{{ cidr.network }}", "{{ cidr.mask }}")
+{% endfor %}
+  ) {
+    return "DIRECT";
+  }
+
+  host = host.toLowerCase();
+  resolved_ip = dnsResolve(host);
+
+{% if proxy_cidrs | default([]) | length > 0 %}
+  // Proxy CIDR allowlist — route matching IPs through proxy (e.g. Telegram DCs)
+  if (
+{% for cidr in proxy_cidrs %}
+    isInNet(host, "{{ cidr.network }}", "{{ cidr.mask }}"){% if not loop.last %} ||{% endif %}
+
+{% endfor %}
+  ) {
+    return "{{ (pac_proxy_chain | default(_pac_proxy_chain_default)) | join('; ') }}";
+  }
+
+  if (resolved_ip) {
+    if (
+{% for cidr in proxy_cidrs %}
+      isInNet(resolved_ip, "{{ cidr.network }}", "{{ cidr.mask }}"){% if not loop.last %} ||{% endif %}
+
+{% endfor %}
+    ) {
+      return "{{ (pac_proxy_chain | default(_pac_proxy_chain_default)) | join('; ') }}";
+    }
+
+{% for cidr in pac_direct_cidrs %}
+    if (isInNet(resolved_ip, "{{ cidr.network }}", "{{ cidr.mask }}")) {
+      return "DIRECT";
+    }
+{% endfor %}
+  }
+{% else %}
+  if (resolved_ip) {
+{% for cidr in pac_direct_cidrs %}
+    if (isInNet(resolved_ip, "{{ cidr.network }}", "{{ cidr.mask }}")) {
+      return "DIRECT";
+    }
+{% endfor %}
+  }
+{% endif %}
+
+{% if pac_exact_domains | length > 0 %}
+  if (
+{% for domain in pac_exact_domains %}
+    host === "{{ domain | lower }}" || dnsDomainIs(host, ".{{ domain | lower }}"){% if not loop.last %} ||{% endif %}
+{% endfor %}
+  ) {
+    return "{{ (pac_proxy_chain | default(_pac_proxy_chain_default)) | join('; ') }}";
+  }
+
+{% endif %}
+{% if pac_glob_patterns | length > 0 %}
+  if (
+{% for pattern in pac_glob_patterns %}
+    shExpMatch(host, "{{ pattern | lower }}"){% if not loop.last %} ||{% endif %}
+{% endfor %}
+  ) {
+    return "{{ (pac_proxy_chain | default(_pac_proxy_chain_default)) | join('; ') }}";
+  }
+
+{% endif %}
+  return "DIRECT";
+}

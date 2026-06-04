@@ -1,0 +1,7 @@
+# Additional domains allowed through the Envoy proxy but NOT included in PAC.
+# Same syntax as resources.txt — one pattern per line, # for comments.
+# These domains will be proxied if a client explicitly uses the proxy,
+# but PAC/WPAD will not auto-route them through the proxy.
+#whitelist  googleapis for claude behind proxy installation
+storage.googleapis.com
+ipinfo.io

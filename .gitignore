@@ -1,0 +1,21 @@
+# Plaintext WireGuard / Cloak keys must never be committed to this repo.
+# See the security notice at the top of README.md.
+wg-keys/
+wg-cloak-keys/
+*.key
+*_private*
+*_secret*
+
+# OS / editor cruft
+.DS_Store
+*:Zone.Identifier
+*.swp
+*~
+
+# Ansible runtime
+*.retry
+.ansible/
+
+# Local overrides
+inventory.local.ini
+group_vars/all/local.*

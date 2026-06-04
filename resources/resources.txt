@@ -1,0 +1,137 @@
+# Domain list for PAC/WPAD generation.
+# Lines starting with # are ignored.
+# Empty lines are ignored.
+#
+# Syntax:
+# - example.com
+#   Matches example.com and all subdomains, for example api.example.com.
+# - *.example.com
+#   Matches only subdomains via shell-style wildcard matching.
+#   It does not match the root domain example.com.
+# - api-??.example.com
+#   ? matches a single character, * matches any number of characters.
+#
+# Keep one pattern per line.
+
+eth0.me
+2ip.ru
+accounts.google.com
+accounts.google.com.tr
+accounts.google.de
+storage.googleapis.com
+
+my-dev.http.dev.fortisds.tech
+crm-dev.http.dev.fortisds.tech
+catalog-dev.http.dev.fortisds.tech
+pat-dev.http.dev.fortisds.tech
+api-dev.http.dev.fortisds.tech
+admin-panel-dev.http.dev.fortisds.tech
+auth-dev.http.dev.fortisds.tech
+my-qa.http.dev.fortisds.tech
+crm-qa.http.dev.fortisds.tech
+catalog-qa.http.dev.fortisds.tech
+pat-qa.http.dev.fortisds.tech
+api-qa.http.dev.fortisds.tech
+auth-qa.http.dev.fortisds.tech
+admin-panel-qa.http.dev.fortisds.tech
+file-service-dev.http.dev.fortisds.tech
+file-service-qa.http.dev.fortisds.tech
+file-service-preprod.http.dev.fortisds.tech
+file-service.http.dev.fortisds.tech
+file-service.http.prod.fortisds.tech
+is-fs-dev.http.dev.fortisds.tech
+is-fs-qa.http.dev.fortisds.tech
+keycloak-dev.http.dev.fortisds.tech
+keycloak-qa.http.dev.fortisds.tech
+keycloak-preprod.http.dev.fortisds.tech
+keycloak.http.prod.fortisds.tech
+sso.infra.fortisds.tech
+fortisds.testops.cloud
+
+is-fs.preprod.fortis.world
+my.preprod.fortis.world
+crm.preprod.fortis.world
+catalog.preprod.fortis.world
+pat.preprod.fortis.world
+api.preprod.fortis.world
+admin-panel.preprod.fortis.world
+auth.preprod.fortis.world
+is-media.fortis.world
+my.fortis.world
+crm.fortis.world
+catalog.fortis.world
+pat.fortis.world
+api.fortis.world
+admin-panel.fortis.world
+auth.fortis.world
+docs.fortis.world
+support.wefortis.com
+
+anthropic.com
+claude.ai
+claude.com
+chatgpt.com
+openai.com
+oaistatic.com
+oaiusercontent.com
+grok.com
+x.ai
+x.com
+cursor.sh
+cursorapi.com
+cursor-cdn.com
+download.todesktop.com
+downloads.cursor.com
+anysphere-binaries.s3.us-east-1.amazonaws.com
+
+notion.com
+notion.site
+notion.so
+api.notion.com
+img.notionusercontent.com
+notionusercontent.com
+secure.notion-static.com
+audioprocessor.www.notion.so
+www.zendesk.com
+
+api.eu.amplitude.com
+cloud.temporal.io
+paypage.sandbox.ngenius-payments.com
+auth0.com
+challenges.cloudflare.com
+api.aws
+amazonaws.com
+amazoncognito.com
+amazonwebservices.com
+aws.amazon.com
+awsapps.com
+awsstatic.com
+aws.dev
+signin.aws
+cloudfront.net
+elasticbeanstalk.com
+nsupdate.info
+
+# Telegram
+telegram.org
+t.me
+telegram.me
+
+# JetBrains
+jetbrains.com
+jetbrains.ai
+
+# Context7 Demin
+context7.com
+
+#granola for transcription
+granola.ai
+
+#vaultspay
+test-ext-api.vp.encyb.in
+
+circleback.ai
+
+figma.com
+
+make.com

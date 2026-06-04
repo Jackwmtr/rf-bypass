@@ -1,0 +1,57 @@
+---
+# Per-tunnel external-IP probes for rf-bypass RU nodes.
+#
+# Builds external_ip_collector__probes from wg_connections (single source of
+# truth) and hands it to the generic node-exporter-external-ip-collector role.
+#
+# UID / fwmark / table are derived from the exit node's wg_ip last octet, so:
+#   - additions to wg_connections never reshuffle existing assignments
+#   - the same exit_node always gets the same UID/mark/table across nodes
+#
+# Resulting metric (one series per tunnel, per host):
+#   node_external_ip_info{exit_node, ru_interface, ip, city, country,
+#                         region, latitude, longitude} {0|1}
+#
+# Usage:
+#   ansible-playbook -i inventory.ini setup-monitoring.yml
+
+- name: Deploy per-tunnel external-IP probes
+  hosts: ru_nodes
+  become: yes
+  vars:
+    _ru_conns: "{{ wg_connections
+                   | selectattr('ru_node', 'eq', inventory_hostname)
+                   | list }}"
+  pre_tasks:
+    - name: Build probe specs from wg_connections
+      set_fact:
+        external_ip_collector__probes: >-
+          {{ external_ip_collector__probes | default([]) + [{
+              'name': item.exit_node,
+              'exit_node': item.exit_node,
+              'ru_interface': item.ru_interface,
+              'uid':           external_ip_collector__uid_base
+                               + (hostvars[item.exit_node]['wg_ip'].split('.')[-1] | int),
+              'fwmark':        external_ip_collector__mark_base
+                               + (hostvars[item.exit_node]['wg_ip'].split('.')[-1] | int),
+              'table':         external_ip_collector__table_base
+                               + (hostvars[item.exit_node]['wg_ip'].split('.')[-1] | int),
+              'rule_priority': external_ip_collector__rule_priority_base
+                               + (hostvars[item.exit_node]['wg_ip'].split('.')[-1] | int),
+          }] }}
+      loop: "{{ _ru_conns }}"
+      loop_control:
+        loop_var: item
+        label: "{{ item.exit_node }} via {{ item.ru_interface }}"
+
+    - name: SNAT source = this host's wg_ip
+      set_fact:
+        external_ip_collector__snat_source: "{{ wg_ip }}"
+
+    - name: Show derived probe specs
+      debug:
+        msg: "{{ external_ip_collector__probes }}"
+        verbosity: 1
+
+  roles:
+    - role: node-exporter-external-ip-collector

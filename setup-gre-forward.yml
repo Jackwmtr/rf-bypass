@@ -1,0 +1,313 @@
+---
+# Ansible Playbook: GRE tunnel ingress with policy routing via WireGuard
+#
+# Tunnels themselves are declared in netplan (network.tunnels) so that
+# systemd-networkd owns their lifecycle — addresses survive `netplan apply`,
+# reboots, and unrelated network changes. This playbook only manages the
+# iptables mark/forward rules that hand GRE-ingress traffic to the same
+# fwmark→table 100 path used by Envoy.
+#
+# Usage:
+#   ansible-playbook -i inventory.ini setup-gre-forward.yml
+#   ansible-playbook -i inventory.ini setup-gre-forward.yml --tags verify
+
+- name: Setup GRE forwarding on RU nodes
+  hosts: ru_nodes
+  become: yes
+  tags: [gre]
+  vars:
+    # Single shared mark (0x1) for both envoy and GRE-forwarded traffic.
+    # Must match envoy_mark in setup-envoy-wg.yml — the ip rule and unified
+    # SNAT are owned by envoy-wg-policy; this playbook only sets the mark
+    # on GRE ingress and manages the FORWARD chain.
+    envoy_mark: 1
+    gre_policy_script_path: /usr/local/sbin/gre-forward-policy.sh
+    gre_policy_service_path: /etc/systemd/system/gre-forward-policy.service
+    gre_netplan_path: /etc/netplan/60-rf-bypass-gre.yaml
+  handlers:
+    - name: apply netplan
+      command: netplan apply
+    - name: restart gre-forward-policy
+      systemd:
+        name: gre-forward-policy.service
+        state: restarted
+        daemon_reload: yes
+    # netplan apply wipes ip rules / iptables that aren't declared in
+    # netplan itself, including the per-tunnel probe policy routing.
+    # wg-failover-watch self-heals envoy's obvyazka, but there is no
+    # equivalent healer for the probes — so we re-apply explicitly.
+    - name: restart wg-probe-policy
+      systemd:
+        name: wg-probe-policy.service
+        state: restarted
+        daemon_reload: yes
+      failed_when: false
+  tasks:
+    - name: Collect GRE tunnels for this RU node
+      set_fact:
+        _gre_conns: "{{ gre_tunnels | selectattr('ru_node', 'eq', inventory_hostname) | list }}"
+
+    - name: Collect WG connections for this RU node
+      set_fact:
+        _wg_conns: "{{ wg_connections | selectattr('ru_node', 'eq', inventory_hostname) | list }}"
+
+    # ── Remove netplan + service when no tunnels are defined ─────────────
+
+    - name: Remove rf-bypass GRE netplan file when no tunnels defined
+      file:
+        path: "{{ gre_netplan_path }}"
+        state: absent
+      when: _gre_conns | length == 0
+      notify:
+        - apply netplan
+        - restart wg-probe-policy
+
+    - name: Skip remaining tasks if no GRE tunnels defined
+      meta: end_host
+      when: _gre_conns | length == 0
+
+    # ── sysctl / kernel module ──────────────────────────────────────────
+
+    - name: Enable IPv4 forwarding
+      sysctl:
+        name: net.ipv4.ip_forward
+        value: '1'
+        sysctl_set: yes
+        reload: yes
+
+    - name: Ensure ip_gre kernel module is loaded
+      modprobe:
+        name: ip_gre
+        state: present
+
+    - name: Persist ip_gre module across reboots
+      copy:
+        dest: /etc/modules-load.d/ip_gre.conf
+        content: "ip_gre\n"
+        mode: "0644"
+
+    # ── Cleanup legacy artefacts from prior approaches ──────────────────
+
+    - name: Find stale systemd-networkd GRE files
+      find:
+        paths: /etc/systemd/network
+        patterns: "50-gre*"
+      register: _stale_networkd_files
+
+    - name: Remove stale systemd-networkd GRE files
+      file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ _stale_networkd_files.files }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+      when: _stale_networkd_files.matched > 0
+
+    # ── Declarative tunnels via netplan ─────────────────────────────────
+
+    - name: Render rf-bypass GRE netplan file
+      copy:
+        dest: "{{ gre_netplan_path }}"
+        owner: root
+        group: root
+        # netplan emits a warning (and on some releases refuses to read)
+        # files that are world-readable — keep this 0600.
+        mode: "0600"
+        content: |
+          # Managed by Ansible — setup-gre-forward.yml. Do not edit by hand.
+          network:
+            version: 2
+            renderer: networkd
+            tunnels:
+          {% for conn in _gre_conns %}
+              {{ conn.interface }}:
+                mode: gre
+                local: {{ conn.local_ip | default(ansible_host) }}
+                remote: {{ conn.remote_ip }}
+                mtu: 1400
+                addresses:
+                  - {{ conn.tunnel_ip }}
+          {% endfor %}
+      notify:
+        - apply netplan
+        - restart wg-probe-policy
+
+    - name: Apply netplan now if file changed
+      meta: flush_handlers
+
+    # ── Policy routing script (iptables only) ───────────────────────────
+
+    - name: Create GRE forwarding policy script
+      copy:
+        dest: "{{ gre_policy_script_path }}"
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          set -eu
+          #
+          # GRE tunnel interfaces are declared in {{ gre_netplan_path }} and
+          # owned by systemd-networkd. This script only installs the iptables
+          # rules that mark GRE ingress for the envoy-wg-policy table-100 path
+          # and permit forwarding between gre+ and wg+ interfaces.
+          #
+
+          ACTION="${1:-apply}"
+
+          # ── iptables: mark on ingress, forward chain ──────────────────
+          # ip rule (fwmark→table 100) and SNAT are owned by envoy-wg-policy.
+
+          add_mark_rule() {
+            iptables -t mangle -C PREROUTING -i gre+ -j MARK --set-mark {{ envoy_mark }} 2>/dev/null || \
+              iptables -t mangle -A PREROUTING -i gre+ -j MARK --set-mark {{ envoy_mark }}
+          }
+
+          del_mark_rule() {
+            while iptables -t mangle -C PREROUTING -i gre+ -j MARK --set-mark {{ envoy_mark }} 2>/dev/null; do
+              iptables -t mangle -D PREROUTING -i gre+ -j MARK --set-mark {{ envoy_mark }}
+            done
+          }
+
+          add_forward_rule() {
+            iptables -C FORWARD -i gre+ -o wg+ -j ACCEPT 2>/dev/null || \
+              iptables -A FORWARD -i gre+ -o wg+ -j ACCEPT
+            iptables -C FORWARD -i wg+ -o gre+ -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
+              iptables -A FORWARD -i wg+ -o gre+ -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+          }
+
+          del_forward_rule() {
+            while iptables -C FORWARD -i gre+ -o wg+ -j ACCEPT 2>/dev/null; do
+              iptables -D FORWARD -i gre+ -o wg+ -j ACCEPT
+            done
+            while iptables -C FORWARD -i wg+ -o gre+ -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null; do
+              iptables -D FORWARD -i wg+ -o gre+ -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+            done
+          }
+
+          # ── Main ──────────────────────────────────────────────────────
+
+          case "$ACTION" in
+            apply)
+              del_forward_rule
+              del_mark_rule
+              add_mark_rule
+              add_forward_rule
+              ip route flush cache
+              ;;
+            remove)
+              del_forward_rule
+              del_mark_rule
+              ip route flush cache
+              ;;
+            *)
+              echo "Usage: $0 [apply|remove]" >&2
+              exit 1
+              ;;
+          esac
+      notify: restart gre-forward-policy
+
+    # ── systemd service ─────────────────────────────────────────────────
+
+    - name: Create GRE forwarding policy systemd unit
+      copy:
+        dest: "{{ gre_policy_service_path }}"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Policy routing for GRE forwarding via WireGuard
+          After=network-online.target systemd-networkd-wait-online.service envoy-wg-policy.service{% for conn in _wg_conns %} wg-quick@{{ conn.ru_interface }}.service{% endfor %}
+
+          Wants=network-online.target envoy-wg-policy.service
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart={{ gre_policy_script_path }} apply
+          ExecStop={{ gre_policy_script_path }} remove
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: restart gre-forward-policy
+
+    - name: Enable and start GRE forwarding policy
+      systemd:
+        name: gre-forward-policy.service
+        enabled: yes
+        state: started
+        daemon_reload: yes
+
+# ── Verify ────────────────────────────────────────────────────────────────
+
+- name: Verify GRE forwarding setup
+  hosts: ru_nodes
+  become: yes
+  gather_facts: no
+  tags: [verify]
+  tasks:
+    - name: Collect GRE tunnels for this RU node
+      set_fact:
+        _gre_conns: "{{ gre_tunnels | selectattr('ru_node', 'eq', inventory_hostname) | list }}"
+
+    - name: Skip host if no GRE tunnels defined
+      meta: end_host
+      when: _gre_conns | length == 0
+
+    - name: Check rf-bypass GRE netplan file present
+      stat:
+        path: /etc/netplan/60-rf-bypass-gre.yaml
+      register: gre_netplan_stat
+
+    - name: Check GRE forwarding policy service state
+      command: systemctl is-active gre-forward-policy.service
+      register: gre_policy_state
+      changed_when: false
+
+    - name: Check GRE interfaces
+      command: "ip -br link show type gre"
+      register: gre_iface_output
+      changed_when: false
+      failed_when: false
+
+    - name: Check GRE interface addresses
+      command: "ip -br addr show {{ item.interface }}"
+      register: gre_addr_output
+      changed_when: false
+      failed_when: false
+      loop: "{{ _gre_conns }}"
+      loop_control:
+        label: "{{ item.interface }}"
+
+    - name: Check mangle PREROUTING rules
+      command: iptables -t mangle -S PREROUTING
+      register: mangle_output
+      changed_when: false
+
+    - name: Check FORWARD rules
+      command: iptables -S FORWARD
+      register: forward_output
+      changed_when: false
+
+    - name: Check ip_forward sysctl
+      command: sysctl net.ipv4.ip_forward
+      register: ipfwd_output
+      changed_when: false
+
+    - name: Show verification summary
+      debug:
+        msg: |
+          netplan file present: {{ gre_netplan_stat.stat.exists }}
+          gre-forward-policy.service: {{ gre_policy_state.stdout }}
+          ip_forward: {{ ipfwd_output.stdout }}
+          GRE interfaces:
+          {{ gre_iface_output.stdout | default('(none)') }}
+          GRE addresses:
+          {% for result in gre_addr_output.results %}
+          {{ result.stdout | default('(not found)') }}
+          {% endfor %}
+          mangle PREROUTING (expect MARK set 0x1 on gre+):
+          {{ mangle_output.stdout }}
+          FORWARD chain:
+          {{ forward_output.stdout }}

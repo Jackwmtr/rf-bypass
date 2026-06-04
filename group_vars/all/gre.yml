@@ -1,0 +1,56 @@
+# GRE tunnel map — defines point-to-point GRE tunnels from clients to RU nodes.
+#
+# Traffic arriving on GRE interfaces is marked (fwmark 0x1, same mark as
+# Envoy), policy-routed into table 100, and SNATed to the RU node's wg_ip
+# before leaving via WireGuard tunnels to exit nodes. The ip rule and SNAT
+# are owned by envoy-wg-policy; this playbook only sets the ingress mark
+# and installs the FORWARD chain ACCEPT rules.
+#
+# Prefix management is client-side: clients decide which destination prefixes
+# to route into the GRE tunnel. The RU node forwards everything it receives.
+#
+#   ru_node    : inventory hostname (must match inventory.ini)
+#   interface  : GRE interface name on the RU node (gre1, gre2, ...)
+#   remote_ip  : client's IP address (GRE peer)
+#   tunnel_ip  : RU node's IP inside the GRE point-to-point link (CIDR)
+#   local_ip   : (optional) override GRE local endpoint; defaults to ansible_host
+#
+# local_ip is derived automatically from ansible_host of the ru_node
+# unless overridden — use this when the node has an elastic/floating IP.
+# Adding a new client tunnel:
+#   1. Append an entry below with a unique interface name per ru_node.
+#   2. Run: ansible-playbook -i inventory.ini setup-gre-forward.yml
+
+gre_tunnels:
+  - ru_node: prx1-rf-bypass-a
+    interface: gre1
+    remote_ip: 158.160.127.217
+    tunnel_ip: 10.230.0.17/30
+  
+
+  - ru_node: prx1-rf-bypass-b
+    interface: gre1
+    remote_ip: 158.160.127.217
+    tunnel_ip: 10.230.0.21/30
+
+
+# vpn1 srv
+  - ru_node: prx1-rf-bypass-a
+    interface: gre2
+    remote_ip: 172.16.66.57
+    tunnel_ip: 10.230.0.25/30
+# vpn2 srv
+  - ru_node: prx1-rf-bypass-a
+    interface: gre3
+    remote_ip: 172.16.67.45
+    tunnel_ip: 10.230.0.29/30
+# vpn1 srv 
+  - ru_node: prx1-rf-bypass-b
+    interface: gre2
+    remote_ip: 172.16.66.57
+    tunnel_ip: 10.230.0.33/30
+# vpn2 srv
+  - ru_node: prx1-rf-bypass-b
+    interface: gre3
+    remote_ip: 172.16.67.45
+    tunnel_ip: 10.230.0.37/30

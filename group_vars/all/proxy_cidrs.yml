@@ -1,0 +1,21 @@
+# IP CIDRs that should be routed through the proxy.
+#
+# Used by both Envoy (Lua filter allowlist) and PAC/WPAD (isInNet matching).
+# Connections to these IPs bypass the domain allowlist — they are allowed
+# through the proxy regardless of the Host header.
+#
+# Format: list of {network, prefix_len, mask} dicts.
+#   network    : network address
+#   prefix_len : CIDR prefix length (used by Envoy Lua filter)
+#   mask       : dotted-decimal netmask (used by PAC isInNet)
+
+proxy_cidrs:
+  # Telegram DC ranges — https://core.telegram.org/resources/cidr.txt
+  - { network: "149.154.160.0", prefix_len: 20, mask: "255.255.240.0" }
+  - { network: "91.108.4.0",    prefix_len: 22, mask: "255.255.252.0" }
+  - { network: "91.108.8.0",    prefix_len: 22, mask: "255.255.252.0" }
+  - { network: "91.108.12.0",   prefix_len: 22, mask: "255.255.252.0" }
+  - { network: "91.108.16.0",   prefix_len: 22, mask: "255.255.252.0" }
+  - { network: "91.108.20.0",   prefix_len: 22, mask: "255.255.252.0" }
+  - { network: "91.108.56.0",   prefix_len: 22, mask: "255.255.252.0" }
+  - { network: "185.76.151.0",  prefix_len: 24, mask: "255.255.255.0" }

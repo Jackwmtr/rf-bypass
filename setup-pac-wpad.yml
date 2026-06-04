@@ -1,0 +1,212 @@
+---
+# Ansible Playbook: deploy PAC/WPAD hosting for the RU forward proxy
+#
+# Usage:
+#   Full deployment:
+#     ansible-playbook -i inventory.ini setup-pac-wpad.yml
+#
+#   Regenerate PAC/WPAD only after editing resources/resources.txt:
+#     ansible-playbook -i inventory.ini setup-pac-wpad.yml --tags regen
+#
+# Notes:
+#   - This playbook does not modify Envoy configuration.
+#   - WPAD auto-discovery on clients still requires DNS/DHCP configuration outside this playbook.
+#   - By default, PAC/WPAD is served from the ru_node over HTTP/80 with nginx.
+#   - pac_proxy_chain defines what PAC returns for matched domains.
+#   - To use multiple proxy hosts, override it, for example:
+#       -e 'pac_proxy_chain=["PROXY proxy1.example.com:3128","PROXY proxy2.example.com:3128","DIRECT"]'
+
+- name: Deploy PAC/WPAD hosting for RU proxy
+  hosts: ru_nodes
+  become: yes
+  tags: [pac_wpad]
+  vars:
+    pac_resources_file: "{{ playbook_dir }}/resources/resources.txt"
+    pac_web_root: /var/www/pac
+    pac_filename: proxy.pac
+    wpad_filename: wpad.dat
+    pac_public_host: "{{ pac_public_hostname | default(ansible_host) }}"
+    pac_public_scheme: "{{ pac_public_scheme_override | default('http') }}"
+    pac_public_port: "{{ pac_public_port_override | default('80') }}"
+    pac_http_port: "{{ pac_listen_port | default(80) }}"
+    pac_proxy_host: "{{ pac_proxy_hostname | default(ansible_host) }}"
+    pac_proxy_port: "{{ envoy_proxy_listen_port | default(3128) }}"
+    _pac_proxy_chain_default:
+      - "PROXY {{ pac_proxy_host }}:{{ pac_proxy_port }}"
+      - DIRECT
+    pac_server_names:
+      - "{{ pac_public_host }}"
+      - "{{ ansible_host }}"
+      - "{{ inventory_hostname }}"
+      - localhost
+      - 127.0.0.1
+    pac_direct_cidrs:
+      - { network: "127.0.0.0", mask: "255.0.0.0" }
+      - { network: "10.0.0.0", mask: "255.0.0.0" }
+      - { network: "172.16.0.0", mask: "255.240.0.0" }
+      - { network: "192.168.0.0", mask: "255.255.0.0" }
+    pac_raw_entries: >-
+      {{
+        lookup('file', pac_resources_file)
+        .splitlines()
+        | map('trim')
+        | reject('equalto', '')
+        | reject('match', '^#')
+        | unique
+        | list
+      }}
+    pac_exact_domains: "{{ pac_raw_entries | reject('search', '[*?]') | list }}"
+    pac_glob_patterns: "{{ pac_raw_entries | select('search', '[*?]') | list }}"
+    pac_required_packages:
+      - nginx
+  tasks:
+    - name: Check installed PAC packages
+      command: "dpkg-query -W -f='${Status}' {{ item }}"
+      register: pac_package_checks
+      changed_when: false
+      failed_when: false
+      tags: [deploy]
+      loop: "{{ pac_required_packages }}"
+
+    - name: Collect missing PAC packages
+      set_fact:
+        pac_missing_packages: "{{ pac_package_checks.results | rejectattr('stdout', 'search', 'install ok installed') | map(attribute='item') | list }}"
+      tags: [deploy]
+
+    - name: Install missing PAC packages
+      apt:
+        name: "{{ pac_missing_packages }}"
+        state: present
+        update_cache: yes
+        lock_timeout: 30
+      when: pac_missing_packages | length > 0
+      tags: [deploy]
+
+    - name: Create PAC web root
+      file:
+        path: "{{ pac_web_root }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      tags: [deploy, regen]
+
+    - name: Generate PAC file from resources list
+      template:
+        src: "{{ playbook_dir }}/templates/proxy.pac.j2"
+        dest: "{{ pac_web_root }}/{{ pac_filename }}"
+        owner: root
+        group: root
+        mode: "0644"
+      tags: [deploy, regen]
+
+    - name: Generate WPAD file from PAC template
+      template:
+        src: "{{ playbook_dir }}/templates/proxy.pac.j2"
+        dest: "{{ pac_web_root }}/{{ wpad_filename }}"
+        owner: root
+        group: root
+        mode: "0644"
+      tags: [deploy, regen]
+
+    - name: Deploy nginx.conf for PAC/WPAD
+      copy:
+        dest: /etc/nginx/nginx.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          user www-data;
+          worker_processes auto;
+          pid /run/nginx.pid;
+
+          events {
+            worker_connections 768;
+          }
+
+          http {
+            include /etc/nginx/mime.types;
+            default_type application/octet-stream;
+            access_log /var/log/nginx/access.log;
+            error_log /var/log/nginx/error.log;
+
+            server {
+              listen {{ pac_http_port }};
+              listen [::]:{{ pac_http_port }};
+              server_name {{ pac_server_names | unique | join(' ') }};
+              root {{ pac_web_root }};
+
+              location = /{{ pac_filename }} {
+                default_type application/x-ns-proxy-autoconfig;
+                add_header Cache-Control "no-cache, no-store, must-revalidate";
+              }
+
+              location = /{{ wpad_filename }} {
+                default_type application/x-ns-proxy-autoconfig;
+                add_header Cache-Control "no-cache, no-store, must-revalidate";
+              }
+
+              location / {
+                return 404;
+              }
+            }
+          }
+      tags: [deploy]
+
+    - name: Validate nginx config
+      command: nginx -t
+      changed_when: false
+      tags: [deploy]
+
+    - name: Enable and start nginx
+      systemd:
+        name: nginx.service
+        enabled: yes
+        state: restarted
+      tags: [deploy]
+
+    - name: Reload nginx after PAC regeneration
+      systemd:
+        name: nginx.service
+        state: reloaded
+      tags: [regen]
+
+- name: Verify PAC/WPAD deployment
+  hosts: ru_nodes
+  become: yes
+  gather_facts: no
+  tags: [verify]
+  vars:
+    pac_filename: proxy.pac
+    wpad_filename: wpad.dat
+    pac_public_host: "{{ pac_public_hostname | default(ansible_host) }}"
+    pac_public_scheme: "{{ pac_public_scheme_override | default('http') }}"
+    pac_public_port: "{{ pac_public_port_override | default('80') }}"
+  tasks:
+    - name: Check nginx service state
+      command: systemctl is-active nginx.service
+      register: pac_nginx_state
+      changed_when: false
+
+    - name: Check local PAC endpoint
+      command: "curl -fsS http://127.0.0.1/{{ pac_filename }}"
+      register: pac_local_output
+      changed_when: false
+
+    - name: Check local WPAD endpoint
+      command: "curl -fsS http://127.0.0.1/{{ wpad_filename }}"
+      register: wpad_local_output
+      changed_when: false
+
+    - name: Show PAC/WPAD verification summary
+      debug:
+        msg: |
+          nginx.service: {{ pac_nginx_state.stdout }}
+          PAC URL:
+          {{ pac_public_scheme }}://{{ pac_public_host }}{% if pac_public_port not in ['80', '443'] %}:{{ pac_public_port }}{% endif %}/{{ pac_filename }}
+          WPAD URL:
+          {{ pac_public_scheme }}://{{ pac_public_host }}{% if pac_public_port not in ['80', '443'] %}:{{ pac_public_port }}{% endif %}/{{ wpad_filename }}
+          PAC preview:
+          {{ pac_local_output.stdout }}
+          WPAD preview:
+          {{ wpad_local_output.stdout }}
