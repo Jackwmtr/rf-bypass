@@ -4,43 +4,6 @@ Ansible automation for a RU-resident forward-proxy layer that tunnels selected
 egress traffic through WireGuard + Cloak to out-of-country exit nodes, with
 automatic failover and optional multipath load balancing.
 
-> ## ⚠️ Security notice — read before using this codebase
->
-> The original (internal) repository **commits plaintext WireGuard and Cloak
-> private keys** under `wg-keys/` and `wg-cloak-keys/`. This is an explicit
-> threat-model choice for a closed internal git server, where ops convenience
-> (zero-touch redeploy from any operator's clone) is valued higher than
-> compartmentalisation of key material.
->
-> **In this snapshot the key directories have been removed.** If you intend to
-> reuse this codebase, decide before you do anything else:
->
-> - **Never commit private keys to a public or shared repository.** If you
->   adopt this layout as-is, restrict the repo to operators who already have
->   prod access — i.e. treat the repo itself as a secret.
-> - **Better:** refactor `setup-wg-cloak.yml` to store keys outside the git
->   tree (ansible-vault, an external secret store, generated-on-host with the
->   public key fetched back). This is left as an exercise — out of scope of
->   the migration that produced this snapshot.
->
-> **About key regeneration.** `setup-wg-cloak.yml`'s local key-gen tasks
-> create files only if they're missing. So:
->
-> - Fresh install with empty `wg-keys/` and `wg-cloak-keys/` → new keys are
->   generated locally, then deployed to both sides — works.
-> - Existing prod cluster, run with empty key dirs → new keys generated, then
->   pushed to one side, but the **peer side already has the old configuration
->   under its name**, so the handshake breaks until both sides are re-keyed
->   simultaneously. **Do not delete the production key dirs.** Only the
->   snapshot in this repo has them removed.
->
-> ## Inventory and topology are placeholders
->
-> [`inventory.ini`](inventory.ini) contains commented-out example hosts only.
-> Fill in real hostnames, IPs and `wg_ip`s before running anything.
-> [`group_vars/all/wg.yml`](group_vars/all/wg.yml) and
-> [`group_vars/all/gre.yml`](group_vars/all/gre.yml) carry the topology that
-> was active at snapshot time — review and adjust them.
 
 ## What this project does
 
@@ -99,6 +62,45 @@ header comments there for how to add a new ru_node or a standby tunnel.
 A connection can be marked `monitor_only: true` — it is built and pinged like
 a normal tunnel, but excluded from all routes. See
 [Adding a monitor-only tunnel](#adding-a-monitor-only-tunnel) below.
+
+> ## ⚠️ Security notice — read before using this codebase
+>
+> The original (internal) repository **commits plaintext WireGuard and Cloak
+> private keys** under `wg-keys/` and `wg-cloak-keys/`. This is an explicit
+> threat-model choice for a closed internal git server, where ops convenience
+> (zero-touch redeploy from any operator's clone) is valued higher than
+> compartmentalisation of key material.
+>
+> **In this snapshot the key directories have been removed.** If you intend to
+> reuse this codebase, decide before you do anything else:
+>
+> - **Never commit private keys to a public or shared repository.** If you
+>   adopt this layout as-is, restrict the repo to operators who already have
+>   prod access — i.e. treat the repo itself as a secret.
+> - **Better:** refactor `setup-wg-cloak.yml` to store keys outside the git
+>   tree (ansible-vault, an external secret store, generated-on-host with the
+>   public key fetched back). This is left as an exercise — out of scope of
+>   the migration that produced this snapshot.
+>
+> **About key regeneration.** `setup-wg-cloak.yml`'s local key-gen tasks
+> create files only if they're missing. So:
+>
+> - Fresh install with empty `wg-keys/` and `wg-cloak-keys/` → new keys are
+>   generated locally, then deployed to both sides — works.
+> - Existing prod cluster, run with empty key dirs → new keys generated, then
+>   pushed to one side, but the **peer side already has the old configuration
+>   under its name**, so the handshake breaks until both sides are re-keyed
+>   simultaneously. **Do not delete the production key dirs.** Only the
+>   snapshot in this repo has them removed.
+>
+> ## Inventory and topology are placeholders
+>
+> [`inventory.ini`](inventory.ini) contains commented-out example hosts only.
+> Fill in real hostnames, IPs and `wg_ip`s before running anything.
+> [`group_vars/all/wg.yml`](group_vars/all/wg.yml) and
+> [`group_vars/all/gre.yml`](group_vars/all/gre.yml) carry the topology that
+> was active at snapshot time — review and adjust them.
+
 
 ## Runbook
 
